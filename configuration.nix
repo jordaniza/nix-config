@@ -22,6 +22,16 @@
 
   networking.hostName = "nixos"; # Define your hostname.
 
+  # eMudhra intermediate CA compromise: https://emudhra.we-have-a-problem.com/
+  # emSign ECC Root CA - G3 is already absent from NSS 3.131.1.
+  security.pki.caCertificateBlacklist = [
+    "Comodo AAA Services root"
+  ];
+
+  # Use the system CA bundle for Node.js TLS verification.
+  environment.variables.NODE_OPTIONS = "--use-openssl-ca";
+  environment.variables.SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
+
   # binplorer is related to a supply chain attack on some aragon repos. Don't remove it.
   networking.extraHosts = ''
     217.79.240.58  api.etherscan.io

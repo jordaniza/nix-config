@@ -18,15 +18,6 @@ require("image").setup({
 	hijack_file_patterns = { "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.avif" },
 })
 
--- lsp for solidity
-vim.lsp.config("solidity", {
-	cmd = { "nomicfoundation-solidity-language-server", "--stdio" },
-	filetypes = { "solidity" },
-	root_markers = { ".git" },
-	workspace_required = true,
-})
-vim.lsp.enable("solidity")
-
 -- remove cmp for markdown
 require("cmp").setup({
 	enabled = function()
