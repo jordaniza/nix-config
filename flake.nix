@@ -4,6 +4,8 @@
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-26.05";
     brave-nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
+    # Pin Foundry 1.8.6 from nixpkgs-unstable.
+    foundry-nixpkgs.url = "github:nixos/nixpkgs/4fe25e12eb9f4c744966dd3de5a05246cf098601";
     home-manager = {
       url = "github:nix-community/home-manager/release-26.05";
       inputs.nixpkgs.follows = "nixpkgs";

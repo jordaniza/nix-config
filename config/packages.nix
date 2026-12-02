@@ -65,9 +65,10 @@ in {
     live-server-node
     gcc
     uv
-    foundry
+    inputs.foundry-nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system}.foundry
 
     # apps
+    snapshot
     discord
     telegram-desktop
     slack

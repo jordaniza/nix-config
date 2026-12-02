@@ -10,6 +10,9 @@
   };
 
   servers = {
+    # JSON and JSON Schema
+    jsonls.enable = true;
+
     # Solidity; reuse the existing npm-installed server.
     solidity_ls_nomicfoundation = {
       enable = true;
