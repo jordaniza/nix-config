@@ -27,6 +27,8 @@ in {
       "--gtk-version=3"
     ] ++ lib.optionals isDesktop [
       "--render-node-override=${customHardware.gpu.renderNode}"
+    ] ++ lib.optionals (device == "laptop") [
+      "--render-node-override=/dev/dri/renderD128"
     ];
 
     # Extension IDs are found in the URL of the Chrome Web Store.

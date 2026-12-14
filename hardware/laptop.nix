@@ -11,6 +11,13 @@
 in {
   _module.args.customHardware.gpu = null;
 
+  hardware.graphics = {
+    enable = true;
+    extraPackages = [pkgs.intel-media-driver];
+  };
+
+  environment.systemPackages = [pkgs.libva-utils];
+
   imports = [
     (modulesPath + "/installer/scan/not-detected.nix")
   ];
