@@ -25,6 +25,7 @@
       ''
     );
     "hypr/hyprpaper.conf".source = ./hyprpaper.conf;
+    "hypr/scripts/firefox-profile.py".source = ./scripts/firefox-profile.py;
     "hypr/scripts/cycle-floating.sh" = {
       source = ./scripts/cycle-floating.sh;
       executable = true;
