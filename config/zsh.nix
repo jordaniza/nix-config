@@ -39,6 +39,8 @@
       wisprup = "wispup";
       wu = "wispup";
       wkill = "pkill -TERM -u $UID -o -x 'Wispr Flow'";
+      yolo = "PCODEX_NO_YOLO=1 ${config.home.homeDirectory}/.local/bin/pcodex";
+      "yolo!" = "PCODEX_NO_YOLO=0 ${config.home.homeDirectory}/.local/bin/pcodex";
       clearswap = "rm -rf ~/.local/state/nvim/swap/*";
       # forge commands
       ft = "forge test";

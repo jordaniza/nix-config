@@ -166,6 +166,7 @@
 
   # Enable Docker.
   virtualisation.docker.enable = true;
+  virtualisation.podman.enable = true;
 
   # Enable sound with pipewire.
   services.pulseaudio.enable = false;

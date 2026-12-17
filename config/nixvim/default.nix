@@ -24,7 +24,7 @@ in {
 
     globals.mapleader = " ";
 
-    keymaps = import ./keymaps.nix;
+    keymaps = (import ./shared-keymaps.nix) ++ (import ./keymaps.nix);
     plugins = import ./plugins {inherit pkgs;};
 
     colorschemes.dracula.enable = true;
