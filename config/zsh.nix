@@ -36,6 +36,9 @@
       rl = "reload";
       nixup = "sudo nixos-rebuild switch --flake ~/.nix#default --impure && reload";
       nu = "nixup";
+      wisprup = "wispup";
+      wu = "wispup";
+      wkill = "pkill -TERM -u $UID -o -x 'Wispr Flow'";
       clearswap = "rm -rf ~/.local/state/nvim/swap/*";
       # forge commands
       ft = "forge test";

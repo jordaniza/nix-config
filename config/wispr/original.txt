@@ -1,0 +1,1447 @@
+# Archived vendor installer. Stop if sourced or run through a shell.
+return 1 2>/dev/null || exit 1
+#!/usr/bin/env bash
+# Installs Wispr Flow for the current user. Served as install.sh beside the AppImage:
+#
+#   curl -fsSL https://<download host>/linux/install.sh | bash
+#   wget -qO- https://<download host>/linux/install.sh | bash   # Ubuntu 22.04 and others ship wget, not curl
+#   bash linux-install.sh --from-file WisprFlow-<version>-<arch>.AppImage   # a local build
+#   bash linux-install.sh --uninstall            # keeps settings and history; --purge removes them too
+#
+# It installs only what the Wispr Flow release key signed: the feed's Ed25519 signature covers version, URL and
+# sha256. A local file is checked against the latest.json beside it; --allow-unsigned accepts one with no signature.
+# It never replaces the installed version with an older one, as the in-app updater; --allow-downgrade does.
+# Everything lands in the home directory. Where the kernel keeps unprivileged user namespaces from programs without
+# an AppArmor profile (Ubuntu 23.10 and later), it asks for sudo once to install one, so Chromium's sandbox works.
+# On Wayland desktops other than GNOME and KDE (Sway, Hyprland, COSMIC), where Flow pastes with wtype and wl-copy, the
+# same sudo installs them with the system package manager; --no-system-packages leaves them to you. Re-running it
+# updates in place.
+set -euo pipefail
+
+download_base="${WISPR_FLOW_DOWNLOAD_BASE:-https://dl.wisprflow.com/wispr-flow/linux}"
+
+mode=install from_file="" start=1 allow_unsigned=0 allow_downgrade=0 system_packages=1
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--from-file)
+		from_file="${2:?--from-file needs a path}"
+		shift
+		;;
+	--uninstall) mode=uninstall ;;
+	--purge) mode=purge ;;
+	--no-start) start=0 ;;
+	--allow-unsigned) allow_unsigned=1 ;;
+	--allow-downgrade) allow_downgrade=1 ;;
+	--no-system-packages) system_packages=0 ;;
+	-h | --help)
+		sed -n '2,16p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
+		exit 0
+		;;
+	*)
+		echo "unknown option: $1" >&2
+		exit 2
+		;;
+	esac
+	shift
+done
+
+[ "$allow_unsigned" -eq 0 ] || [ -n "$from_file" ] || {
+	echo "--allow-unsigned applies to --from-file only" >&2
+	exit 2
+}
+
+# A terminal that is itself an AppImage leaks its bundled libraries, which break coreutils.
+unset LD_LIBRARY_PATH
+
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+install_dir="$data_home/wispr-flow"
+appimage="$install_dir/WisprFlow.AppImage"
+# The desktop id is reverse-DNS: GNOME 48 refuses shortcuts from an app id without a dot. The command, the link scheme and
+# the window class stay wispr-flow.
+app_id=ai.wispr.Flow
+desktop_file="$data_home/applications/$app_id.desktop"
+icon_file="$data_home/icons/hicolor/512x512/apps/wispr-flow.png"
+bin_link="$HOME/.local/bin/wispr-flow"
+autostart_file="$config_home/autostart/$app_id.desktop"
+# The helper writes one for its second portal app id (shortcuts that exist only while dictating).
+dictation_desktop_file="$data_home/applications/$app_id.Dictation.desktop"
+# The helper writes it on KDE: Plasma before 6.7 offers fake input (the paste keys) only to a program listed this way.
+helper_desktop_file="$data_home/applications/$app_id.Helper.desktop"
+user_name="$(id -un | tr -c 'A-Za-z0-9_\n-' '_')"
+apparmor_file="/etc/apparmor.d/wispr-flow-$user_name"
+# Where questions are read: piped from curl, the script itself is stdin.
+tty_in=/dev/tty
+etc_dir=/etc pkg_db=/var/db/pkg binfmt_dir=/proc/sys/fs/binfmt_misc
+
+# On a terminal: colour, the logo and a download bar. Anywhere else (CI, logs, NO_COLOR, TERM=dumb, a non-UTF-8
+# locale) the same words as plain lines, which the installer tests read.
+utf8=0
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]-8* | *[Uu][Tt][Ff]8*) utf8=1 ;; esac
+fancy=0
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ] && [ "$utf8" -eq 1 ]; then fancy=1; fi
+truecolor=0
+case "${COLORTERM:-}" in truecolor | 24bit) truecolor=1 ;; esac
+reset=$'\033[0m' bold=$'\033[1m' dim=$'\033[2m' italic=$'\033[3m'
+# Wispr's lavender to gold, sampled; 256-colour fallbacks beside.
+gradient_rgb=(169,156,255 184,154,226 199,158,190 212,163,140 221,170,51)
+gradient_256=(147 141 182 180 178)
+colour() { # colour INDEX: the gradient's INDEXth stop (0-4)
+	if [ "$truecolor" -eq 1 ]; then printf '\033[38;2;%sm' "${gradient_rgb[$1]//,/;}"; else printf '\033[38;5;%sm' "${gradient_256[$1]}"; fi
+}
+lavender="" gold="" cream="" cream_bg="" track="" green="" yellow="" red=""
+if [ "$fancy" -eq 1 ]; then
+	cream=$'\033[38;5;230m' cream_bg=$'\033[48;5;230m'
+	[ "$truecolor" -eq 0 ] || cream=$'\033[38;2;255;255;235m' cream_bg=$'\033[48;2;255;255;235m'
+	# The bar's empty track: a fixed dark grey, since "dim" on a coloured background is nearly as bright as the fill.
+	track=$'\033[38;5;239m'
+	lavender="$(colour 0)" gold="$(colour 4)" green=$'\033[38;5;114m' yellow=$'\033[38;5;221m' red=$'\033[38;5;203m'
+fi
+
+# A blank line between groups on a terminal; plain output stays one line per message.
+gap() { [ "$fancy" -eq 0 ] || printf '\n'; }
+say() {
+	local line="$*"
+	[ "$utf8" -eq 1 ] || line="${line/#â€¢ /- }"
+	if [ "$fancy" -eq 1 ]; then printf '    %s\n' "$line"; else printf '%s\n' "$line"; fi
+}
+step() { if [ "$fancy" -eq 1 ]; then printf '  %sâ—†%s %s\n' "$lavender" "$reset" "$*"; else printf '%s\n' "$*"; fi; }
+ok() { if [ "$fancy" -eq 1 ]; then printf '  %sâœ“%s %s\n' "$green" "$reset" "$*"; else printf '%s\n' "$*"; fi; }
+warn() { if [ "$fancy" -eq 1 ]; then printf '  %s!%s %s\n' "$yellow" "$reset" "$*"; else printf 'WARNING: %s\n' "$*"; fi; }
+die() {
+	if [ "$fancy" -eq 1 ]; then printf '  %sâœ— %s%s\n' "$red" "$*" "$reset" >&2; else printf 'ERROR: %s\n' "$*" >&2; fi
+	exit 1
+}
+
+# The Flow mark (flow-symbol.svg): five bars in 20 half rows, top inclusive, bottom exclusive.
+logo_top=(0 9 3 9 0) logo_bot=(20 18 17 18 20)
+right3="" right4="" right5=""
+draw_logo() { # with tops[] and bots[] set; right3-5 are the text beside rows 3-5
+	local r i up lo cell line
+	for r in $(seq 0 9); do
+		line="  $cream"
+		for i in 0 1 2 3 4; do
+			up=0 lo=0
+			[ "${tops[$i]}" -le $((2 * r)) ] && [ $((2 * r)) -lt "${bots[$i]}" ] && up=1
+			[ "${tops[$i]}" -le $((2 * r + 1)) ] && [ $((2 * r + 1)) -lt "${bots[$i]}" ] && lo=1
+			# A full cell is painted with the background colour: block glyphs leave seams in many terminal fonts.
+			case "$up$lo" in 11) cell="$cream_bg   $reset$cream" ;; 10) cell="â–€â–€â–€" ;; 01) cell="â–„â–„â–„" ;; *) cell="   " ;; esac
+			line+="$cell  "
+		done
+		line+="$reset  "
+		case "$r" in 3) line+="$right3" ;; 4) line+="$right4" ;; 5) line+="$right5" ;; esac
+		printf '%s%s\033[K\n' "$line" "$reset"
+	done
+}
+banner() { # banner [uninstall]
+	[ "$fancy" -eq 1 ] || return 0
+	tops=("${logo_top[@]}") bots=("${logo_bot[@]}")
+	right4="$bold${cream}Wispr ${gold}Flow$reset$cream for Linux$reset" right5="${dim}Don't type, just speak.$reset"
+	[ "${1:-}" != uninstall ] || right4="$bold${cream}Wispr ${gold}Flow$reset" right5="${dim}uninstall$reset"
+	printf '\n'
+	draw_logo
+	printf '\n'
+}
+
+# start_download URL FILE: fetch in the background, so the password step can run while the AppImage comes in.
+dl_pid="" dl_start=""
+start_download() {
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --retry 3 -o "$2" "$1" &
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -O "$2" "$1" &
+	else die "needs curl or wget"; fi
+	dl_pid=$! dl_start=$(date +%s.%N)
+}
+
+# finish_download FILE SIZE: on a terminal, a lavender-to-gold bar with megabytes and speed until the fetch ends.
+finish_download() {
+	local file="$1" size="$2" width=32 start="$dl_start" now got pct fill i bar rate rc
+	if [ "$fancy" -eq 1 ] && [ -t 2 ] && [ "$size" -gt 0 ]; then
+		printf '\n\033[?25l'
+		while :; do
+			got=$(stat -c %s "$file" 2>/dev/null || echo 0)
+			kill -0 "$dl_pid" 2>/dev/null || break
+			draw_bar
+			sleep 0.1
+		done
+	fi
+	wait "$dl_pid" && rc=0 || rc=$?
+	dl_pid=""
+	if [ "$fancy" -eq 1 ] && [ -t 2 ] && [ "$size" -gt 0 ]; then
+		[ "$rc" -ne 0 ] || {
+			got=$size
+			draw_bar
+		}
+		printf '\n\n\033[?25h'
+	fi
+	return "$rc"
+}
+draw_bar() {
+	pct=$((got * 100 / size))
+	[ "$pct" -gt 100 ] && pct=100
+	fill=$((pct * width / 100)) bar=""
+	for i in $(seq 0 $((width - 1))); do
+		if [ "$i" -lt "$fill" ]; then bar+="$bold$(colour $((i * 5 / width)))â”\
+\
+"; else bar+="$reset$trackâ”€"; fi
+	done
+	now=$(date +%s.%N)
+	rate=$(awk -v g="$got" -v s="$start" -v n="$now" 'BEGIN { t = n - s; printf "%.1f", (t > 0 ? g / t / 1048576 : 0) }')
+	printf '\r  %s%s  %3d%%  %s%d / %d MB  %s MB/s%s ' "$bar" "$reset" "$pct" "$dim" $((got / 1048576)) \
+		$((size / 1048576)) "$rate" "$reset"
+}
+
+[ "$(uname -s)" = Linux ] || die "This installer is for Linux. On macOS or Windows, download Wispr Flow from https://wisprflow.ai"
+case "$(uname -m)" in
+x86_64 | amd64) arch=x64 ;;
+# Only x64 is published; a local arm64 build still installs with --from-file.
+aarch64 | arm64)
+	arch=arm64
+	[ -n "$from_file" ] || [ "$mode" != install ] || die "Wispr Flow for Linux runs on x86_64 PCs only for now."
+	;;
+*) die "Wispr Flow for Linux runs on x86_64 PCs only for now, not $(uname -m)." ;;
+esac
+
+work_dir="$(mktemp -d)"
+portal=""
+trap '[ -z "$dl_pid" ] || kill "$dl_pid" 2>/dev/null; rm -rf "$work_dir"; [ "$fancy" -eq 0 ] || printf '"'"'\033[?25h'"'"'' EXIT
+
+# fetch URL FILE: a small file, quietly.
+fetch() {
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL --retry 3 -o "$2" "$1"
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -O "$2" "$1"
+	else die "needs curl or wget"; fi
+}
+
+json_field() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$2" | head -n 1; }
+
+# The release key and its offline backup, the same as src/main/linux/linuxUpdateSigningKey.ts (desktop/Linux.md,
+# "Shipping", "Signing"). A signature from either is accepted, so a leaked or lost release key can be replaced.
+release_public_key='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAwjuFOxA9xGRHOuuH22w4OECjO+KCW5vAssjJ3wVQ4d4=
+-----END PUBLIC KEY-----'
+backup_public_key='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAdtOefxgGsjyKjjPtoy8G0bZ/rtAtOB5lkofYFblT4Lk=
+-----END PUBLIC KEY-----'
+
+# The statement the release key signs; scripts/package-linux.sh and main/linux/linuxAppImage.ts build the same text.
+signed_message() { printf 'wispr-flow-linux-update-v1\narch=%s\nversion=%s\nurl=%s\nsha256=%s\n' "$arch" "$1" "$2" "$3"; }
+
+# RFC 8032 Ed25519 verification, for systems whose openssl is missing or older than 1.1.1. Arguments: public key
+# PEM, message, signature; exits 0 only for a valid signature.
+ed25519_verify_py='
+import base64, hashlib, sys
+p = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+d = -121665 * pow(121666, p - 2, p) % p
+I = pow(2, (p - 1) // 4, p)
+def add(P, Q):
+    A = (P[1] - P[0]) * (Q[1] - Q[0]) % p
+    B = (P[1] + P[0]) * (Q[1] + Q[0]) % p
+    C = 2 * P[3] * Q[3] * d % p
+    D = 2 * P[2] * Q[2] % p
+    E, F, G, H = B - A, D - C, D + C, B + A
+    return (E * F % p, G * H % p, F * G % p, E * H % p)
+def mul(s, P):
+    Q = (0, 1, 1, 0)
+    while s:
+        if s & 1:
+            Q = add(Q, P)
+        P = add(P, P)
+        s >>= 1
+    return Q
+def same(P, Q):
+    return (P[0] * Q[2] - Q[0] * P[2]) % p == 0 and (P[1] * Q[2] - Q[1] * P[2]) % p == 0
+def recover_x(y, sign):
+    if y >= p:
+        return None
+    x2 = (y * y - 1) * pow(d * y * y + 1, p - 2, p) % p
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (p + 3) // 8, p)
+    if (x * x - x2) % p:
+        x = x * I % p
+    if (x * x - x2) % p:
+        return None
+    return p - x if (x & 1) != sign else x
+def point(b):
+    y = int.from_bytes(b, "little")
+    x = recover_x(y & ((1 << 255) - 1), y >> 255)
+    return None if x is None else (x, y & ((1 << 255) - 1), 1, x * (y & ((1 << 255) - 1)) % p)
+gy = 4 * pow(5, p - 2, p) % p
+gx = recover_x(gy, 0)
+G = (gx, gy, 1, gx * gy % p)
+pem = open(sys.argv[1]).read().split("-----")[2]
+public = base64.b64decode("".join(pem.split()))[-32:]
+message = open(sys.argv[2], "rb").read()
+sig = open(sys.argv[3], "rb").read()
+A = point(public)
+R = point(sig[:32]) if len(sig) == 64 else None
+s = int.from_bytes(sig[32:], "little")
+if A is None or R is None or s >= L:
+    sys.exit(1)
+h = int.from_bytes(hashlib.sha512(sig[:32] + public + message).digest(), "little") % L
+sys.exit(0 if same(mul(s, G), add(R, mul(h, A))) else 1)
+'
+
+# Either verifier is exact, so accepting when either accepts adds nothing a forger could use.
+verify_ed25519_with() {
+	if command -v openssl >/dev/null 2>&1 && openssl pkeyutl -verify -pubin -inkey "$1" \
+		-rawin -in "$2" -sigfile "$3" >/dev/null 2>&1; then
+		return 0
+	fi
+	if command -v python3 >/dev/null 2>&1; then
+		python3 -I -c "$ed25519_verify_py" "$1" "$2" "$3"
+		return
+	fi
+	if command -v openssl >/dev/null 2>&1 && openssl pkey -pubin -in "$1" -noout >/dev/null 2>&1; then
+		return 1
+	fi
+	if [ -e "$etc_dir/NIXOS" ]; then
+		[ -n "$from_file" ] || die "checking the release signature needs openssl or python3. On NixOS:" \
+			"nix-shell -p openssl curl --run 'curl -fsSL $download_base/install.sh | bash'"
+		die "checking the release signature needs openssl or python3. On NixOS, run the installer again in nix-shell -p openssl"
+	fi
+	die "checking the release signature needs openssl 1.1.1 or later, or python3"
+}
+
+verify_ed25519() {
+	printf '%s\n' "$release_public_key" >"$work_dir/release-key.pem"
+	printf '%s\n' "$backup_public_key" >"$work_dir/backup-key.pem"
+	verify_ed25519_with "$work_dir/release-key.pem" "$1" "$2" || verify_ed25519_with "$work_dir/backup-key.pem" "$1" "$2"
+}
+
+check_signature() {
+	local version="$1" url="$2" sha256="$3" signature="$4"
+	if [ -z "$signature" ]; then
+		[ "$allow_unsigned" -eq 1 ] || die "this release is not signed; refusing to install it"
+		warn "installing an unsigned build (--allow-unsigned)."
+		return 0
+	fi
+	signed_message "$version" "$url" "$sha256" >"$work_dir/signed-message"
+	printf '%s' "$signature" | base64 -d >"$work_dir/signature" 2>/dev/null || die "the release signature is not base64"
+	verify_ed25519 "$work_dir/signed-message" "$work_dir/signature" ||
+		die "the release signature does not match the Wispr Flow release key; refusing to install it"
+	ok "Signature verified: Wispr Flow $version."
+}
+
+# A registered AppImage handler (NixOS's programs.appimage, AppImageLauncher) starts the app for any AppImage run,
+# --appimage-extract included.
+appimage_handler() { compgen -G "$binfmt_dir/*[Aa]pp[Ii]mage*" >/dev/null; }
+
+# appimage_extract FILE PATTERN [SECONDS]: into ./squashfs-root. Past a handler, through a copy without the AppImage
+# magic bytes, which the kernel runs as the plain runtime it is. The copy sits beside the install, where programs may
+# run (/tmp can be noexec), and has no .AppImage name, which a handler can match on too.
+appimage_extract() {
+	local file="$1" copy="$install_dir/.extract-runtime"
+	if appimage_handler; then
+		cp "$1" "$copy"
+		printf '\0\0\0' | dd of="$copy" bs=1 seek=8 conv=notrunc status=none
+		file="$copy"
+	fi
+	${3:+timeout "$3"} "$file" --appimage-extract "$2"
+	local rc=$?
+	rm -f "$copy"
+	return "$rc"
+}
+
+# The version the installed AppImage carries, read without starting it; empty when there is none to read.
+installed_version() {
+	[ -f "$appimage" ] || return 0
+	(
+		cd "$work_dir" && rm -rf squashfs-root
+		appimage_extract "$appimage" '*.desktop' 20 >/dev/null 2>&1 &&
+			sed -n 's/^X-AppImage-Version=//p' squashfs-root/*.desktop 2>/dev/null | head -n 1
+		rm -rf squashfs-root
+	) || true
+}
+
+# An old signed feed replayed by the download host must not roll an install back.
+refuse_downgrade() {
+	local version="$1" installed
+	[ "$allow_downgrade" -eq 0 ] || return 0
+	installed="$(installed_version)"
+	[[ "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$installed" != "$version" ] || return 0
+	[ "$(printf '%s\n%s\n' "$installed" "$version" | sort -V | head -n 1)" != "$version" ] ||
+		die "Wispr Flow $installed is installed and this release is the older $version; --allow-downgrade installs it"
+}
+
+# A local build is signed through the latest.json that package-linux.sh writes beside it.
+check_local_file() {
+	local file="$1" feed sha256 signature
+	feed="$(dirname "$from_file")/latest.json"
+	sha256="$(sha256sum "$file" | cut -d' ' -f1)"
+	if [ -f "$feed" ] && [ "$(json_field sha256 "$feed" | tr 'A-F' 'a-f')" = "$sha256" ]; then
+		signature="$(json_field signature "$feed")"
+		if [ -z "$signature" ] && [ -f "$from_file.sig" ]; then signature="$(tr -d '[:space:]' <"$from_file.sig")"; fi
+		refuse_downgrade "$(json_field version "$feed")"
+		check_signature "$(json_field version "$feed")" "$(json_field url "$feed")" "$sha256" "$signature"
+	else
+		[ "$allow_unsigned" -eq 1 ] || die "no latest.json beside $from_file describes this file, so its signature cannot be checked"
+		warn "installing an unsigned build (--allow-unsigned)."
+	fi
+}
+
+# Checks the feed and its signature, then starts the download; finish_appimage_download waits for it.
+appimage_sha256="" appimage_size=0 appimage_url=""
+start_appimage_download() {
+	local feed_url="$download_base/$arch/latest.json" url sha256 version
+	step "Checking $feed_url"
+	fetch "$feed_url" "$work_dir/latest.json" || die "could not read $feed_url"
+	version="$(json_field version "$work_dir/latest.json")"
+	url="$(json_field url "$work_dir/latest.json")"
+	sha256="$(json_field sha256 "$work_dir/latest.json" | tr 'A-F' 'a-f')"
+	[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ -n "$url" ] && [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] ||
+		die "$feed_url is not a usable release feed"
+	refuse_downgrade "$version"
+	# Before the download: the signature vouches for the sha256 the download is then held to.
+	check_signature "$version" "$url" "$sha256" "$(json_field signature "$work_dir/latest.json")"
+	case "$url" in http://* | https://*) appimage_url="$url" ;; *) appimage_url="$download_base/$arch/$url" ;; esac
+	appimage_sha256="$sha256"
+	appimage_size="$(sed -n 's/.*"size"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$work_dir/latest.json" | head -n 1)"
+	step "Downloading Wispr Flow $version"
+	start_download "$appimage_url" "$work_dir/WisprFlow.AppImage"
+}
+
+finish_appimage_download() {
+	finish_download "$work_dir/WisprFlow.AppImage" "${appimage_size:-0}" || die "could not download $appimage_url"
+	echo "$appimage_sha256  $work_dir/WisprFlow.AppImage" | sha256sum -c --status ||
+		die "the download does not match its signed checksum"
+}
+
+# Main processes of this user's Wispr Flow AppImages (Chromium rewrites their environment, so which file a mount
+# came from is not readable), or of the directory tree that earlier development installs left in the install dir.
+main_pids() {
+	local pid exe
+	for pid in $(pgrep -u "$(id -u)" -f 'Wispr Flow' 2>/dev/null || true); do
+		tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q -- ' --type=' && continue
+		exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+		# shellcheck disable=SC2254
+		case "$exe" in $1) echo "$pid" ;; esac
+	done
+	return 0
+}
+
+# Processes earlier builds left behind when their AppImage mount went away under them (a log-out): a network service
+# held under ptrace by its crashpad handler. A program on a detached mount reads as /<path inside the image>.
+reap_detached() {
+	local pid
+	for pid in $(pgrep -u "$(id -u)" -f '[.]mount_[Ww]ispr' 2>/dev/null || true); do
+		case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in
+		"/Wispr Flow" | /chrome_crashpad_handler) kill -9 "$pid" 2>/dev/null || true ;;
+		esac
+	done
+}
+
+# Asks the running app to quit through its single-instance handoff, so only the instance using this user's settings
+# is affected. Returns 1 when nothing was running.
+stop_app() {
+	local appimage_pids tree_pids
+	reap_detached
+	# The AppImage runtime names its mount after the name it was started by (.mount_WisprFâ€¦ from the file,
+	# .mount_wispr-â€¦ from the wispr-flow link), so any mount whose main program is "Wispr Flow" counts. NixOS's
+	# appimage-run starts it from its own extracted copy instead.
+	appimage_pids="$(
+		main_pids '*/.mount_*/Wispr Flow'
+		main_pids '*/appimage-run/*/Wispr Flow'
+	)"
+	tree_pids="$(main_pids "$install_dir/Wispr Flow")"
+	[ -n "$appimage_pids$tree_pids" ] || return 1
+	step "Quitting the running Wispr Flow"
+	# shellcheck disable=SC2086
+	[ -z "$tree_pids" ] || kill $tree_pids 2>/dev/null || true
+	[ -z "$appimage_pids" ] || [ ! -x "$appimage" ] || "$appimage" --quit-app >/dev/null 2>&1 || true
+	# Asked to quit, it saves and exits; one that cannot be asked (no FUSE mount for --quit-app) or does not answer is
+	# stopped, then killed, so nothing keeps running from files the installer is about to replace or remove.
+	for signal in "" TERM KILL; do
+		# shellcheck disable=SC2086
+		[ -z "$signal" ] || kill -s "$signal" $appimage_pids $tree_pids 2>/dev/null || true
+		for _ in $(seq 1 25); do
+			# shellcheck disable=SC2086
+			kill -0 $appimage_pids $tree_pids 2>/dev/null || return 0
+			sleep 0.2
+		done
+	done
+	warn "Wispr Flow is still running; quit it from its tray menu."
+	return 0
+}
+
+needs_apparmor_profile() {
+	[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ] &&
+		[ -d /sys/kernel/security/apparmor ] && command -v apparmor_parser >/dev/null 2>&1
+}
+
+apparmor_profile() {
+	cat <<PROFILE
+# Written by the Wispr Flow installer for $(id -un). Lets Chromium's sandbox create user namespaces, as the
+# profiles shipped for Chrome and VS Code do; it adds no other permission. Removed by install.sh --uninstall.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile wispr-flow-$user_name "$appimage" flags=(unconfined) {
+  userns,
+
+  include if exists <local/wispr-flow-$user_name>
+}
+PROFILE
+}
+
+needs_apparmor_update() {
+	needs_apparmor_profile || return 1
+	# The path is quoted into a profile root loads: one that could close the quote would add rules of its own.
+	case "$appimage" in *[\"\\]* | *$'\n'*) die "no AppArmor profile can name a path with quotes or backslashes: $appimage" ;; esac
+	apparmor_profile >"$work_dir/apparmor"
+	! { [ -f "$apparmor_file" ] && cmp -s "$work_dir/apparmor" "$apparmor_file"; }
+}
+
+apparmor_failed() { die "the installer could not add the AppArmor profile, and Flow's sandbox cannot start without it"; }
+
+install_apparmor_profile() {
+	if ! sudo install -m 644 -o root -g root "$work_dir/apparmor" "$apparmor_file" ||
+		! sudo apparmor_parser -r "$apparmor_file"; then
+		apparmor_failed
+	fi
+}
+
+# The portal's interfaces (for the shortcut hint at the end); empty off Wayland or when no portal answers.
+portal_introspection() {
+	[ "${XDG_SESSION_TYPE:-}" = wayland ] && command -v busctl >/dev/null 2>&1 || return 0
+	busctl --user introspect org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop 2>/dev/null || true
+}
+
+# Flow pastes with wtype and wl-copy on Wayland desktops other than GNOME and KDE. Not on Pantheon (gala has no
+# virtual-keyboard protocol) or Budgie (its labwc drops the virtual keyboard's modifiers): the helper never picks wtype.
+missing_paste_packages() {
+	[ "${XDG_SESSION_TYPE:-}" = wayland ] || return 0
+	case ":${XDG_CURRENT_DESKTOP:-}:" in *:GNOME:* | *:KDE:* | *:Pantheon:* | *:Budgie:*) return 0 ;; esac
+	local packages=""
+	command -v wtype >/dev/null 2>&1 || packages="wtype"
+	command -v wl-copy >/dev/null 2>&1 || packages="${packages:+$packages }wl-clipboard"
+	printf '%s' "$packages"
+}
+
+package_manager() {
+	local id manager
+	# An image-based system (Silverblue, Kinoite) refuses dnf installs; the hint covers it.
+	[ ! -e /run/ostree-booted ] || return 0
+	for id in $(sed -nE 's/^(ID|ID_LIKE)=//p' /etc/os-release 2>/dev/null | tr -d "\"'"); do
+		case "$id" in
+		debian | ubuntu) manager=apt-get ;;
+		fedora) manager=dnf ;;
+		arch) manager=pacman ;;
+		opensuse* | suse) manager=zypper ;;
+		*) continue ;;
+		esac
+		command -v "$manager" >/dev/null 2>&1 && {
+			echo "$manager"
+			return 0
+		}
+	done
+	for manager in apt-get dnf pacman zypper; do
+		command -v "$manager" >/dev/null 2>&1 && {
+			echo "$manager"
+			return 0
+		}
+	done
+	return 0
+}
+
+install_packages() {
+	local manager="$1" names
+	shift
+	names="$(printf '%s' "$*" | sed 's/ / and /')"
+	step "Installing $names with $manager"
+	case "$manager" in
+	apt-get)
+		sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@" >/dev/null 2>&1 </dev/null ||
+			{ sudo apt-get update -q >/dev/null </dev/null &&
+				sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@" >/dev/null </dev/null; }
+		;;
+	dnf) sudo dnf install -y -q "$@" >/dev/null </dev/null ;;
+	pacman) sudo pacman -S --needed --noconfirm "$@" >/dev/null </dev/null ;;
+	zypper) sudo zypper --non-interactive --quiet install "$@" >/dev/null </dev/null ;;
+	esac && ok "Installed $names" || warn "$manager could not install $names."
+}
+
+# One sudo prompt covers every step; sudo keeps the credential for the next.
+install_system_parts() {
+	local apparmor=0 packages="" manager=""
+	needs_apparmor_update && apparmor=1
+	if [ "$system_packages" -eq 1 ]; then
+		packages="$(missing_paste_packages)"
+		[ -z "$packages" ] || manager="$(package_manager)"
+	fi
+	[ "$apparmor" -eq 1 ] || [ -n "$manager" ] || return 0
+	gap
+	step "The installer needs your password (sudo) once, to add:"
+	[ "$apparmor" -eq 0 ] || say "â€¢ an AppArmor profile ($apparmor_file), which lets Flow's sandbox start"
+	[ -z "$manager" ] || say "â€¢ $(printf '%s' "$packages" | sed 's/ / and /') from $manager, which Flow uses to paste on this desktop"
+	say "Wispr Flow itself never runs as root."
+	# `sudo -v` asks for a password unless every sudoers entry for the user is NOPASSWD (verifypw=all), even where
+	# the commands below would run without one, as for a cloud image's user who is also in the sudo group.
+	# Indent sudo's own prompt: sudo-rs (Ubuntu 25.10+) wraps a -p prompt in its "[sudo: ...]" frame.
+	if ! sudo -n true 2>/dev/null && ! {
+		[ "$fancy" -eq 0 ] || printf '    '
+		sudo -v
+	}; then
+		[ "$apparmor" -eq 0 ] || apparmor_failed
+		return 0
+	fi
+	[ "$apparmor" -eq 0 ] || {
+		install_apparmor_profile
+		ok "Added the AppArmor profile"
+	}
+	# shellcheck disable=SC2086
+	[ -z "$manager" ] || install_packages "$manager" $packages
+}
+
+remove_apparmor_profile() {
+	[ -f "$apparmor_file" ] || return 0
+	step "Removing Flow's AppArmor profile, $apparmor_file, needs your password (sudo):"
+	# One sudo for both steps, so a refusal asks for the password once. A refused sudo must not stop the rest of the
+	# uninstall; the profile names a path that no longer exists.
+	# shellcheck disable=SC2016
+	sudo sh -c 'apparmor_parser -R "$1" 2>/dev/null; rm -f "$1"' _ "$apparmor_file" ||
+		say "The AppArmor profile stays at $apparmor_file; remove it with: sudo rm $apparmor_file"
+}
+
+desktop_exec_path() { printf '%s' "$1" | sed 's/\\/\\\\\\\\/g; s/["`$]/\\\\&/g'; }
+
+write_desktop_entry() {
+	mkdir -p "$(dirname "$desktop_file")"
+	# The window's X11 class is wispr-flow: StartupWMClass groups it with this launcher in the dock.
+	# Icon by path: KDE's taskbar showed a blank icon for the name wispr-flow in the user's hicolor folder.
+	cat >"$desktop_file" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Wispr Flow
+Comment=Voice dictation
+Exec="$(desktop_exec_path "$appimage")" %u
+TryExec=$appimage
+Icon=$icon_file
+StartupWMClass=wispr-flow
+MimeType=x-scheme-handler/wispr-flow;
+Terminal=false
+Categories=Utility;
+Actions=quit;
+
+[Desktop Action quit]
+Name=Quit Wispr Flow
+Exec="$(desktop_exec_path "$appimage")" --quit-app
+DESKTOP
+}
+
+install_icon() {
+	(cd "$work_dir" && appimage_extract "$appimage" 'usr/share/icons/hicolor/*' 60 >/dev/null 2>&1) || true
+	local extracted="$work_dir/squashfs-root/usr/share/icons/hicolor/512x512/apps/wispr-flow.png"
+	if [ -f "$extracted" ]; then
+		mkdir -p "$(dirname "$icon_file")"
+		cp "$extracted" "$icon_file"
+		touch "$data_home/icons/hicolor" 2>/dev/null || true
+	fi
+}
+
+# appimage-run (NixOS) starts an AppImage from an extracted copy it keeps per file, named by its sha256: 600 MB for
+# Flow, never used again once the file is replaced. remove_appimage_run_copies [SHA256] removes all of Flow's but that
+# one, and any a Flow that would not quit still runs from. Older appimage-run kept the files in squashfs-root/.
+appimage_run_cache="${XDG_CACHE_HOME:-$HOME/.cache}/appimage-run"
+remove_appimage_run_copies() {
+	local dir
+	for dir in "$appimage_run_cache"/*/; do
+		[ -e "$dir/Wispr Flow" ] || [ -e "$dir/squashfs-root/Wispr Flow" ] || continue
+		[ "$(basename "$dir")" != "${1:-}" ] || continue
+		[ -z "$(main_pids "$dir*")" ] || continue
+		rm -rf "$dir"
+	done
+	return 0
+}
+
+refresh_desktop_database() {
+	update-desktop-database -q "$data_home/applications" 2>/dev/null || true
+	gtk-update-icon-cache -q -t "$data_home/icons/hicolor" 2>/dev/null || true
+}
+
+# Community repackagings (the AUR's wispr-flow-*, the wispr-flow-linux APT and DNF repository, a Gentoo overlay, Nix,
+# installer scripts) run a second Flow that competes for the shortcuts and the wispr-flow command. Each line is "what
+# it is<TAB>how to remove it"; the user removes them, since they belong to the system or another installer.
+other_builds() {
+	local name file found=0
+	if command -v pacman >/dev/null 2>&1; then
+		for name in $(pacman -Qq 2>/dev/null | grep -E '^wispr-flow' || true); do
+			printf '%s\t%s\n' "the $name package" "sudo pacman -R $name"
+			found=1
+		done
+	fi
+	if command -v dpkg-query >/dev/null 2>&1; then
+		for name in $(dpkg-query -W -f '${db:Status-Abbrev}${Package}\n' 'wispr-flow*' 2>/dev/null | sed -n 's/^ii *//p'); do
+			printf '%s\t%s\n' "the $name package" "sudo apt remove $name"
+			found=1
+		done
+	fi
+	if command -v rpm >/dev/null 2>&1; then
+		local remove="sudo dnf remove"
+		command -v dnf >/dev/null 2>&1 || ! command -v zypper >/dev/null 2>&1 || remove="sudo zypper remove"
+		for name in $(rpm -qa --qf '%{NAME}\n' 'wispr-flow*' 2>/dev/null); do
+			printf '%s\t%s\n' "the $name package" "$remove $name"
+			found=1
+		done
+	fi
+	for file in "$pkg_db"/*/wispr-flow-[0-9]*; do
+		[ -d "$file" ] || continue
+		name="${file#"$pkg_db"/}"
+		name="${name%%/*}/wispr-flow"
+		printf '%s\t%s\n' "the $name package" "sudo emerge --unmerge $name"
+		found=1
+	done
+	# Left behind, a package source installs the other build again at the next system update.
+	for file in "$etc_dir"/apt/sources.list.d/wispr-flow.list "$etc_dir"/apt/sources.list.d/wispr-flow.sources \
+		"$etc_dir"/yum.repos.d/wispr-flow.repo "$etc_dir"/zypp/repos.d/wispr-flow.repo; do
+		[ -e "$file" ] && printf '%s\t%s\n' "its package source $file" "sudo rm $file"
+	done
+	# A package's own launcher goes with the package; any other is a build no package manager knows about.
+	local IFS=$'\n'
+	for file in $(
+		type -ap wispr-flow 2>/dev/null
+		[ -e "$bin_link" ] && printf '%s\n' "$bin_link"
+	); do
+		[ "$(readlink -f "$file" 2>/dev/null)" = "$(readlink -f "$appimage" 2>/dev/null)" ] && continue
+		[ "$found" -eq 1 ] && case "$file" in /usr/bin/*) continue ;; esac
+		printf '%s\t%s\n' "$file" "delete it and the app it starts"
+	done | sort -u
+}
+
+warn_other_builds() {
+	local builds what how
+	builds="$(other_builds)"
+	[ -n "$builds" ] || return 0
+	gap
+	warn "Another Wispr Flow build is installed. It competes with this one for your shortcuts, so remove it:"
+	while IFS=$'\t' read -r what how; do say "â€¢ $what: $how"; done <<<"$builds"
+}
+
+do_install() {
+	local was_running=0
+	warn_other_builds
+	if [ -n "$from_file" ]; then
+		[ -f "$from_file" ] || die "no such file: $from_file"
+		cp "$from_file" "$work_dir/WisprFlow.AppImage"
+		check_local_file "$work_dir/WisprFlow.AppImage"
+	else
+		start_appimage_download
+	fi
+	# While the AppImage downloads: every question comes before the wait, so nothing is left asking after it.
+	install_system_parts
+	ask_omarchy_switch
+	[ -n "$from_file" ] || finish_appimage_download
+	chmod 755 "$work_dir/WisprFlow.AppImage"
+
+	# Replacing the AppImage under a running app is safe (it keeps its open file); deleting a directory tree is not.
+	if [ -e "$install_dir/Wispr Flow" ]; then
+		stop_app && was_running=1
+		find "$install_dir" -mindepth 1 -maxdepth 1 ! -name WisprFlow.AppImage -exec rm -rf {} +
+	fi
+	mkdir -p "$install_dir"
+	# Beside the target, so the rename is atomic and the AppArmor profile's path keeps applying.
+	cp "$work_dir/WisprFlow.AppImage" "$install_dir/.WisprFlow.AppImage.new"
+	mv -f "$install_dir/.WisprFlow.AppImage.new" "$appimage"
+
+	portal="$(portal_introspection)"
+	# The quit request goes through the new AppImage, which needs the profile to start.
+	stop_app && was_running=1
+	write_desktop_entry
+	install_icon
+	[ ! -d "$appimage_run_cache" ] ||
+		remove_appimage_run_copies "${appimage_sha256:-$(sha256sum "$appimage" | cut -d' ' -f1)}"
+	mkdir -p "$(dirname "$bin_link")"
+	ln -sfn "$appimage" "$bin_link"
+	refresh_desktop_database
+	mkdir -p "$config_home"
+	xdg-mime default "$app_id.desktop" x-scheme-handler/wispr-flow 2>/dev/null || true
+	# An autostart entry from an earlier install may point at a path that no longer exists; the app rewrites it.
+	if [ -f "$autostart_file" ] && ! grep -qF "$appimage" "$autostart_file"; then
+		sed -i "s|^Exec=.*|Exec=\"$(desktop_exec_path "$appimage")\" --opened-at-login|" "$autostart_file"
+	fi
+
+	ok "Installed: $appimage"
+	case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) say "Add ~/.local/bin to PATH to run wispr-flow from a terminal." ;; esac
+	desktop_hints
+	nixos_hints
+	write_omarchy_dictation
+	add_hyprland_autostart
+	write_niri_window_rules
+
+	local next="Open Wispr Flow from your app menu to get started."
+	if nixos_cannot_start; then
+		next="Once NixOS has AppImage support, open Wispr Flow from your app menu."
+	elif [ "$start" -eq 1 ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+		[ "$was_running" -eq 1 ] && sleep 1
+		setsid -f "$appimage" >/dev/null 2>&1 </dev/null
+		ok "Wispr Flow is starting."
+		next="Wispr Flow is opening. Setup takes about a minute."
+	fi
+	[ "$fancy" -eq 0 ] || printf '\n  %sâœ¦%s %s%s%s\n\n' "$gold" "$reset" "$bold" "$next" "$reset"
+}
+
+# Omarchy's dictation keys (Right Alt held, Alt + Space) reach any app that puts an omarchy-dictation-<backend> adapter
+# on PATH and names itself in Omarchy's defaults (its manual, "Text Extraction & Dictation"). The adapter calls the
+# running app's helper on the session bus (rust-native-helper dictation_bus.rs).
+omarchy_adapter="$HOME/.local/bin/omarchy-dictation-wispr-flow"
+omarchy_installer="$HOME/.local/bin/omarchy-install-dictation-wispr-flow"
+omarchy_remover="$HOME/.local/bin/omarchy-remove-dictation-wispr-flow"
+write_omarchy_dictation() {
+	command -v omarchy-dictation-use >/dev/null 2>&1 || return 0
+	local first=1
+	[ -e "$omarchy_adapter" ] && first=0
+	[ "$first" -eq 0 ] || [ -n "$omarchy_switch" ] || ask_omarchy_switch
+	local old_rules=""
+	[ ! -f "$omarchy_window_rules" ] || old_rules="$(cat "$omarchy_window_rules")"
+	mkdir -p "$(dirname "$omarchy_adapter")"
+	cat >"$omarchy_adapter" <<'ADAPTER'
+#!/bin/bash
+
+# omarchy:summary=Record dictation using Wispr Flow
+# omarchy:args=<start|stop|toggle>
+# Written by Wispr Flow's installer and removed by its --uninstall.
+
+# The Start, Stop and ToggleHandsFree names are a contract with this file on users' machines: keep them.
+call() {
+  if command -v busctl >/dev/null 2>&1; then
+    busctl --user --timeout=2 call ai.wispr.Flow /ai/wispr/Flow ai.wispr.Flow.Dictation "$1" >/dev/null 2>&1
+  else
+    gdbus call --session --timeout 2 --dest ai.wispr.Flow --object-path /ai/wispr/Flow \
+      --method "ai.wispr.Flow.Dictation.$1" >/dev/null 2>&1
+  fi
+}
+
+# Flow's main process, by its executable: a command line naming "Wispr Flow" (a log open in less) is not Flow.
+flow_running() {
+  local pid
+  for pid in $(pgrep -u "$(id -u)" -f 'Wispr Flow' 2>/dev/null); do
+    case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in */"Wispr Flow") return 0 ;; esac
+  done
+  return 1
+}
+
+answering() {
+  if command -v busctl >/dev/null 2>&1; then
+    busctl --user --timeout=1 call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s \
+      ai.wispr.Flow 2>/dev/null | grep -q true
+  else
+    gdbus call --session --timeout 1 --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+      --method org.freedesktop.DBus.NameHasOwner ai.wispr.Flow 2>/dev/null | grep -q true
+  fi
+}
+
+# No answer: start Flow unless it is already running (its helper restarting), wait up to $2 seconds for its helper to
+# take its name on the bus, then make the call once more.
+not_running() {
+  # This install's own launcher: another build's wispr-flow may come first on PATH. --toggle-dictation starts it with
+  # the hub hidden, which would cover the field the user means to dictate into.
+  if ! flow_running && [ -x "$HOME/.local/bin/wispr-flow" ]; then
+    setsid -f "$HOME/.local/bin/wispr-flow" --toggle-dictation >/dev/null 2>&1 < /dev/null
+  fi
+  local tries=$(( $2 * 4 ))
+  until answering; do
+    tries=$(( tries - 1 ))
+    if [ "$tries" -le 0 ]; then
+      echo "Wispr Flow is starting. Try again in a moment." >&2
+      exit 1
+    fi
+    sleep 0.25
+  done
+  call "$1"
+}
+
+# omarchy-dictation holds its lock while this runs, and the key's release waits at most 5 s for it: a start retried
+# later would leave push-to-talk on with its release lost.
+case "${1:-}" in
+  start) call Start || not_running Start 4 ;;
+  stop) call Stop || true ;;
+  toggle) call ToggleHandsFree || not_running ToggleHandsFree 10 ;;
+  *) echo "Usage: omarchy dictation wispr-flow <start|stop|toggle>" >&2; exit 1 ;;
+esac
+ADAPTER
+	cat >"$omarchy_installer" <<'INSTALLER'
+#!/bin/bash
+
+# omarchy:summary=Use Wispr Flow for dictation
+# Written by Wispr Flow's installer and removed by its --uninstall.
+
+set -e
+# Quiet: switching stops the previous backend, which may print its own status.
+omarchy-dictation-use wispr-flow >/dev/null
+omarchy-restart-hyprctl >/dev/null
+echo "Omarchy's dictation keys now use Wispr Flow: hold Right Alt to talk, or press Alt + Space to start and stop."
+INSTALLER
+	write_omarchy_remover
+	chmod 755 "$omarchy_adapter" "$omarchy_installer" "$omarchy_remover"
+	write_omarchy_window_rules
+	add_omarchy_menu_row
+	# Only the first install chooses Flow: a user who went back to another backend keeps it through updates.
+	if [ "$first" -eq 0 ]; then
+		# Omarchy reads the rules with dofile, which Hyprland's autoreload does not watch.
+		if [ "$old_rules" != "$(cat "$omarchy_window_rules")" ] &&
+			[ "$(omarchy-default-dictation 2>/dev/null || true)" = wispr-flow ]; then
+			reload_hyprland
+			say "Reloaded Hyprland to apply Wispr Flow's window rules."
+		fi
+		return 0
+	fi
+	if [ "$omarchy_switch" = no ]; then
+		say "Omarchy's dictation keys still use $omarchy_name. To use Wispr Flow: Setup > Defaults > Dictation in the Omarchy menu, or omarchy default dictation wispr-flow"
+		return 0
+	fi
+	if omarchy-dictation-use wispr-flow >/dev/null 2>&1; then
+		reload_hyprland
+		ok "Omarchy's dictation keys now use Wispr Flow: hold Right Alt to talk, or press Alt + Space to start and stop."
+		say "To change it: Setup > Defaults > Dictation in the Omarchy menu."
+	else
+		warn "Omarchy kept its dictation backend. To use Wispr Flow: omarchy default dictation wispr-flow"
+	fi
+}
+
+reload_hyprland() {
+	{ command -v omarchy-restart-hyprctl >/dev/null 2>&1 && omarchy-restart-hyprctl >/dev/null 2>&1; } ||
+		hyprctl reload >/dev/null 2>&1 || true
+}
+
+# Omarchy's Remove > Dictation runs it, as it runs its own backends' omarchy-remove-dictation-<backend>. The
+# installer is not kept on disk (it usually runs piped from curl), so this fetches the one it came from.
+write_omarchy_remover() {
+	{
+		cat <<'REMOVER'
+#!/bin/bash
+
+# omarchy:summary=Remove Wispr Flow
+# Written by Wispr Flow's installer and removed by its --uninstall.
+
+set -e
+REMOVER
+		printf 'install_url=%q\n' "$download_base/install.sh"
+		cat <<'REMOVER'
+echo "Uninstalling Wispr Flow..."
+# Read whole before it runs: a download cut short must not run half a script.
+if command -v curl >/dev/null 2>&1; then installer=$(curl -fsSL --retry 3 "$install_url")
+elif command -v wget >/dev/null 2>&1; then installer=$(wget -qO- "$install_url")
+else echo "Removing Wispr Flow needs curl or wget." >&2; exit 1; fi
+bash -c "$installer" install.sh --uninstall
+REMOVER
+	} >"$omarchy_remover"
+}
+
+# Omarchy loads <backend>/shortcuts.lua from the config home while that backend is selected (its manual, "Text
+# Extraction & Dictation"). Without these rules Omarchy's title bar sits over Flow's own and its border, shadow and blur
+# frame the transparent status window.
+omarchy_window_rules="$config_home/wispr-flow/shortcuts.lua"
+write_omarchy_window_rules() {
+	mkdir -p "$(dirname "$omarchy_window_rules")"
+	cat >"$omarchy_window_rules" <<'RULES'
+-- Written by Wispr Flow's installer and removed by its --uninstall.
+
+-- Flow draws its own frame on every window. The rule needs Omarchy's title bar plugin loaded: an unknown rule is a
+-- config error, and on Hyprland's first start the plugin loads only after this file.
+local function no_title_bar()
+  if hl.plugin and hl.plugin.hyprbars then
+    o.window({ class = "^wispr-flow$" }, { ["hyprbars:no_bar"] = true })
+  end
+end
+no_title_bar()
+hl.on("hyprland.start", no_title_bar)
+
+-- No size: a rule's size is in layout pixels, which on a scaled screen can be below the window's minimum.
+o.window({ class = "^wispr-flow$", title = "^(Wispr Flow|Flow Hub)$" }, { float = true, center = true })
+
+o.window({ class = "^wispr-flow$", title = "^(Status|Flow Status Indicator)$" }, {
+  border_size = 0,
+  no_blur = true,
+  no_shadow = true,
+})
+RULES
+}
+
+remove_omarchy_window_rules() {
+	rm -f "$omarchy_window_rules"
+	rmdir "$(dirname "$omarchy_window_rules")" 2>/dev/null || true
+}
+
+# Asked with the installer's other questions, before the download finishes. Another backend the user chose is theirs:
+# switched only on a typed yes, and kept on Enter alone or where there is no terminal to ask in.
+omarchy_switch="" omarchy_current="" omarchy_name=""
+ask_omarchy_switch() {
+	omarchy_switch=yes
+	{ command -v omarchy-dictation-use >/dev/null 2>&1 && [ ! -e "$omarchy_adapter" ]; } || return 0
+	omarchy_current="$(omarchy-default-dictation 2>/dev/null || true)"
+	case "$omarchy_current" in '' | wispr-flow) return 0 ;; esac
+	# ${x^} needs bash 4; these functions are also tested under macOS's bash 3.2.
+	omarchy_name="$(printf '%s' "${omarchy_current:0:1}" | tr '[:lower:]' '[:upper:]')${omarchy_current:1}"
+	omarchy_switch=no
+	{ : <"$tty_in"; } 2>/dev/null || return 0
+	# Keys typed before the question (an Enter pasted with the curl line, one pressed during the sudo prompt) wait on
+	# the terminal and would answer it unseen.
+	if [ -c "$tty_in" ]; then while read -r -s -t 0.05 -n 256 _ <"$tty_in"; do :; done; fi
+	local answer="" prompt="Omarchy's dictation keys use $omarchy_name. Switch them to Wispr Flow? [y/N] "
+	gap
+	if [ "$fancy" -eq 1 ]; then printf '  %s?%s %s' "$lavender" "$reset" "$prompt"; else printf '%s' "$prompt"; fi
+	read -r answer <"$tty_in" || answer=n
+	case "$answer" in [yY]*) omarchy_switch=yes ;; esac
+}
+
+# Omarchy's Setup > Defaults > Dictation and Remove > Dictation list only its own backends; rows in the user's menu
+# extension file join them (Omarchy's docs/menu.md). Ours sits between two line comments, which Omarchy's parser drops.
+# Omarchy shows its Remove > Dictation row only while one of its own backends is installed. A user row replaces the
+# whole built-in one (MenuModel.js mergeMenuSources), so ours repeats its icon and label and drops that condition: a menu
+# row with no condition shows while any row under it does.
+omarchy_menu="$config_home/omarchy/extensions/omarchy-menu.jsonc"
+omarchy_menu_row() {
+	cat <<'ROW'
+  // Wispr Flow: added by its installer, removed by its --uninstall.
+  "setup.default.dictation.wispr-flow": {"icon":"\uec12","label":"Wispr Flow","when":"omarchy-cmd-present omarchy-dictation-wispr-flow","checked":"[[ \"$(omarchy-default-dictation)\" == \"wispr-flow\" ]]","action":"omarchy-default-dictation wispr-flow"},
+  "remove.dictation": {"icon":"\uec12","label":"Dictation"},
+  "remove.dictation.wispr-flow": {"icon":"\uec12","label":"Wispr Flow","when":"omarchy-cmd-present omarchy-remove-dictation-wispr-flow","action":"omarchy-launch-floating-terminal-with-presentation omarchy-remove-dictation-wispr-flow"},
+  // Wispr Flow: end
+ROW
+}
+without_omarchy_menu_row() { sed '/^  \/\/ Wispr Flow: added by its installer/,/^  \/\/ Wispr Flow: end$/d' "$1"; }
+
+# Read as Omarchy reads it (MenuModel.js stripJsonc): line comments and trailing commas dropped, then JSON. Without
+# python3 the check is skipped; the edit below keeps a well-formed file well-formed.
+menu_parses() {
+	command -v python3 >/dev/null 2>&1 || return 0
+	python3 -I -c 'import json, re, sys
+text = re.sub(r"(?m)^\s*//[^\n]*(\n|$)", "", open(sys.argv[1], encoding="utf-8").read())
+text = re.sub(r",(\s*[}\]])", r"\1", text)
+if text.strip(): assert isinstance(json.loads(text), dict)' "$1" 2>/dev/null
+}
+
+add_omarchy_menu_row() {
+	local file="$omarchy_menu" tmp="$omarchy_menu.wispr-flow.tmp"
+	if [ ! -s "$file" ]; then
+		mkdir -p "$(dirname "$file")"
+		{
+			printf '{\n'
+			omarchy_menu_row
+			printf '}\n'
+		} >"$file"
+		return 0
+	fi
+	# The row goes in after the opening brace, which must be the file's first line that isn't blank or a comment;
+	# the user's own layout (one line, an "items" object) or a file that doesn't parse is left alone.
+	if ! awk '/^[[:space:]]*(\/\/.*)?$/ { next } { exit !/^[[:space:]]*\{[[:space:]]*$/ }' "$file" ||
+		grep -q '"items"[[:space:]]*:' "$file" || ! menu_parses "$file"; then
+		say "Wispr Flow stays out of Omarchy's dictation menu: the installer doesn't edit $file as it is laid out."
+		return 0
+	fi
+	without_omarchy_menu_row "$file" | ROW="$(omarchy_menu_row)" \
+		awk '!done && /^[[:space:]]*\{[[:space:]]*$/ { print; print ENVIRON["ROW"]; done = 1; next } { print }' >"$tmp"
+	# Written through, not renamed over: the file may be a link into the user's dotfiles.
+	if menu_parses "$tmp"; then cat "$tmp" >"$file"; fi
+	rm -f "$tmp"
+}
+
+remove_omarchy_menu_row() {
+	local file="$omarchy_menu" tmp="$omarchy_menu.wispr-flow.tmp"
+	[ -f "$file" ] && grep -q '^  // Wispr Flow: added by its installer' "$file" || return 0
+	without_omarchy_menu_row "$file" >"$tmp"
+	# A file the installer created holds nothing else.
+	if [ "$(cat "$tmp")" = $'{\n}' ]; then rm -f "$file"; else cat "$tmp" >"$file"; fi
+	rm -f "$tmp"
+}
+
+remove_omarchy_dictation() {
+	rm -f "$omarchy_adapter" "$omarchy_installer" "$omarchy_remover"
+	remove_omarchy_window_rules
+	remove_omarchy_menu_row
+	local selected="$config_home/omarchy/defaults/dictation"
+	[ -f "$selected" ] && [ "$(cat "$selected")" = wispr-flow ] || return 0
+	rm -f "$selected"
+	reload_hyprland
+	say "Omarchy has no dictation backend now: choose one in Setup > Defaults > Dictation."
+}
+
+# Hyprland runs ~/.config/autostart only when uwsm starts it; started plainly (start-hyprland, Hyprland from a tty) it
+# never started Flow at login. Two lines at the top of the user's Hyprland config run ours when Hyprland starts, and
+# ours runs Flow's autostart entry. 0.57 reads only hyprland.lua, earlier versions only hyprland.conf.
+hyprland_autostart="$config_home/wispr-flow/hyprland-autostart"
+hyprland_tag="Wispr Flow: starts it at login. Added by its installer, removed by its --uninstall."
+hyprland_lines() { # hyprland_lines CONFIG: the two lines that CONFIG gets
+	local quoted
+	case "$1" in
+	*.lua)
+		quoted="$(printf '%s' "$hyprland_autostart" | sed 's/[\\"]/\\&/g')"
+		printf -- '-- %s\nhl.on("hyprland.start", function() hl.exec_cmd("\\"%s\\"") end)\n' "$hyprland_tag" "$quoted"
+		;;
+	*) printf '# %s\nexec-once = "%s"\n' "$hyprland_tag" "$hyprland_autostart" ;;
+	esac
+}
+
+# Written in place, not renamed over: the file may be a link into the user's dotfiles. A write cut short (a full disk)
+# puts the user's own copy back, as replace_niri_config does.
+write_hyprland_config() { # write_hyprland_config CONFIG NEW
+	local backup
+	# One per attempt: a later run must not overwrite the copy an earlier failed one kept.
+	backup="$(mktemp "$1.wispr-flow-backup.XXXXXX")" || return 1
+	cp "$1" "$backup" || {
+		rm -f "$backup"
+		return 1
+	}
+	if cat "$2" >"$1"; then
+		rm -f "$backup"
+		return 0
+	fi
+	if cat "$backup" >"$1"; then
+		rm -f "$backup"
+	else warn "Writing $1 failed; your config is saved as $backup."; fi
+	return 1
+}
+
+add_hyprland_autostart() {
+	local config tmp
+	for config in "$config_home/hypr/hyprland.lua" "$config_home/hypr/hyprland.conf"; do
+		# Hyprland writes its own config on a first start where none exists; one created here would replace it.
+		[ -f "$config" ] || continue
+		mkdir -p "$(dirname "$hyprland_autostart")"
+		cat >"$hyprland_autostart" <<'SCRIPT'
+#!/bin/sh
+# Written by Wispr Flow's installer and removed by its --uninstall. Hyprland's config runs it when Hyprland starts.
+# uwsm runs Hyprland, and so this, in a systemd user service, and starts the autostart entry itself.
+grep -q '/user@[0-9]*\.service/' /proc/self/cgroup 2>/dev/null && exit 0
+# The app writes the entry while Launch at login is on and deletes it when it is turned off.
+entry="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/ai.wispr.Flow.desktop"
+[ -f "$entry" ] || exit 0
+grep -qx 'Hidden=true' "$entry" && exit 0
+command="$(sed -n 's/^Exec=//p' "$entry" | head -n 1)"
+[ -n "$command" ] && exec /bin/sh -c "$command"
+SCRIPT
+		chmod 755 "$hyprland_autostart"
+		grep -qF "$hyprland_tag" "$config" && continue
+		# A config Nix or home-manager manages is read-only: the user adds the lines there.
+		if [ ! -w "$config" ]; then
+			say "To start Wispr Flow at login, add to $config: $(hyprland_lines "$config" | tail -n 1)"
+			continue
+		fi
+		# At the top, so --uninstall can take exactly these lines back.
+		tmp="$config.wispr-flow.tmp"
+		{
+			hyprland_lines "$config"
+			cat "$config"
+		} >"$tmp" && write_hyprland_config "$config" "$tmp" ||
+			warn "Could not add Wispr Flow's login start to $config."
+		rm -f "$tmp"
+	done
+}
+
+remove_hyprland_autostart() {
+	local config tmp
+	rm -f "$hyprland_autostart"
+	rmdir "$(dirname "$hyprland_autostart")" 2>/dev/null || true
+	for config in "$config_home/hypr/hyprland.lua" "$config_home/hypr/hyprland.conf"; do
+		[ -f "$config" ] && grep -qF "$hyprland_tag" "$config" || continue
+		if [ "$(head -n 2 "$config")" != "$(hyprland_lines "$config" | head -n 2)" ]; then
+			say "Remove the Wispr Flow lines from $config: they are no longer where the installer put them."
+			continue
+		fi
+		tmp="$config.wispr-flow.tmp"
+		tail -n +3 "$config" >"$tmp" && write_hyprland_config "$config" "$tmp" ||
+			warn "Could not remove Wispr Flow's lines from $config."
+		rm -f "$tmp"
+	done
+}
+
+# niri focuses the status window when it maps and paints its focus ring as a solid block behind the transparent window;
+# niri reads window rules only from its config, so the installer adds one optional include line there and owns the file.
+niri_config="$config_home/niri/config.kdl"
+niri_window_rules="$config_home/niri/wispr-flow.kdl"
+niri_include_marker='// Wispr Flow: added by its installer, removed by its --uninstall'
+niri_include='include optional=true "wispr-flow.kdl"'
+# Any include of the rules file, the user's own spelling included.
+niri_include_pattern='^[[:space:]]*include([[:space:]]+optional=(true|#true))?[[:space:]]+"wispr-flow\.kdl"[[:space:]]*$'
+niri_rules_header="// Written by Wispr Flow's installer and removed by its --uninstall."
+niri_rules() { # niri_rules [blur]
+	printf '%s\n' "$niri_rules_header"
+	cat <<'RULES'
+
+// The status window is transparent and never takes the focus; niri would frame it and fill the frame's background.
+window-rule {
+    match app-id="^wispr-flow$" title="^(Status|Flow Status Indicator)$"
+    open-focused false
+    draw-border-with-background false
+    focus-ring { off; }
+    border { off; }
+    shadow { off; }
+RULES
+	# niri before 26.04 rejects the block, and one unknown rule makes the whole config invalid.
+	[ "${1:-}" != blur ] || printf '    background-effect { blur false; }\n'
+	printf '}\n'
+}
+niri_validates() { niri validate -c "$1" >/dev/null 2>&1; }
+# The config without the installer's marker and include, and without the blank line the installer put before them.
+without_niri_include() {
+	awk -v m="$niri_include_marker" -v inc="$niri_include" '
+        held && $0 != m { print ""; held = 0 }
+        $0 == "" { held = 1; next }
+        $0 == m { held = 0; next }
+        { t = $0; gsub(/^[ \t]+|[ \t]+$/, "", t); if (t == inc) next; print }
+        END { if (held) print "" }
+    ' "$1"
+}
+# Keeps a config linked into dotfiles a link and the user's file mode; a plain file is replaced in one rename.
+replace_niri_config() {
+	if [ -L "$niri_config" ]; then
+		# Written in place, so a write cut short (a full disk) puts the user's own copy back.
+		local backup
+		backup="$(mktemp "$(dirname "$niri_config")/.config.kdl.wispr-flow-backup.XXXXXX")" || return 1
+		cp "$niri_config" "$backup" || {
+			rm -f "$backup"
+			return 1
+		}
+		if cat "$1" >"$niri_config"; then
+			rm -f "$1" "$backup"
+			return 0
+		fi
+		if cat "$backup" >"$niri_config"; then
+			rm -f "$backup"
+		else warn "Writing $niri_config failed; your config is saved as $backup."; fi
+		return 1
+	fi
+	chmod --reference="$niri_config" "$1" 2>/dev/null || true
+	mv -f "$1" "$niri_config"
+}
+# A wispr-flow.kdl the installer did not write is the user's: it is never replaced or deleted.
+niri_rules_ours() { [ ! -e "$niri_window_rules" ] || head -n1 "$niri_window_rules" 2>/dev/null | grep -qxF "$niri_rules_header"; }
+# A plain include of the rules file anywhere in the niri directory: niri rejects a config whose plain include is missing.
+niri_rules_required() {
+	grep -lEs '^[[:space:]]*include[[:space:]]+"(\./)?wispr-flow\.kdl"' "$(dirname "$niri_config")"/*.kdl |
+		grep -qvxF "$niri_window_rules"
+}
+
+write_niri_window_rules() {
+	[ -f "$niri_config" ] || return 0
+	if ! command -v niri >/dev/null 2>&1; then
+		say "Skipped niri's window rules for Wispr Flow: without the niri command the installer cannot check them."
+		return 0
+	fi
+	local dir base candidate rules_tmp variant has_include=0
+	dir="$(dirname "$niri_config")"
+	if [ ! -w "$dir" ] || [ ! -w "$niri_config" ]; then
+		say "Skipped niri's window rules for Wispr Flow: $niri_config or its directory is read-only."
+		return 0
+	fi
+	if ! niri_rules_ours; then
+		say "Skipped niri's window rules for Wispr Flow: $niri_window_rules is yours, so the installer leaves it."
+		return 0
+	fi
+	# Beside the config: niri reads a relative include from the directory of the config path it was given.
+	base="$(mktemp "$dir/.wispr-flow-installer.XXXXXX")" || return 0
+	candidate="$(mktemp "$dir/.wispr-flow-installer.XXXXXX")" || {
+		rm -f "$base"
+		return 0
+	}
+	rules_tmp="$(mktemp "$dir/.wispr-flow-installer.XXXXXX")" || {
+		rm -f "$base" "$candidate"
+		return 0
+	}
+	if ! without_niri_include "$niri_config" >"$base" || ! niri_validates "$base"; then
+		rm -f "$base" "$candidate" "$rules_tmp"
+		warn "Skipped niri's window rules for Wispr Flow: niri reports an error in $niri_config already."
+		return 0
+	fi
+	if grep -Eq "$niri_include_pattern" "$base"; then has_include=1; fi
+	for variant in blur plain; do
+		niri_rules "$variant" >"$rules_tmp" || break
+		{ cat "$base" && printf '\n%s\ninclude optional=true "%s"\n' "$niri_include_marker" "${rules_tmp##*/}"; } \
+			>"$candidate" || break
+		niri_validates "$candidate" || continue
+		# The rules land whole before the config names them: niri reloads both on any change.
+		mv -f "$rules_tmp" "$niri_window_rules" || break
+		if [ "$has_include" -eq 0 ] && ! grep -qxF "$niri_include" "$niri_config"; then
+			{ cat "$base" && { [ -z "$(tail -n1 "$base")" ] || printf '\n'; } &&
+				printf '%s\n%s\n' "$niri_include_marker" "$niri_include"; } >"$candidate" &&
+				replace_niri_config "$candidate" || break
+		fi
+		rm -f "$base" "$candidate"
+		say "Added niri window rules for Wispr Flow's status window ($niri_window_rules)."
+		return 0
+	done
+	rm -f "$base" "$candidate" "$rules_tmp"
+	warn "Skipped niri's window rules for Wispr Flow: niri does not accept them, or $dir could not be written."
+}
+
+# Never fails: the rest of the uninstall must run.
+remove_niri_window_rules() {
+	local dir tmp=""
+	dir="$(dirname "$niri_config")"
+	if [ -f "$niri_config" ] && grep -qxF -e "$niri_include_marker" -e "$niri_include" "$niri_config" 2>/dev/null; then
+		if [ -w "$dir" ] && [ -w "$niri_config" ] && tmp="$(mktemp "$dir/.wispr-flow-installer.XXXXXX" 2>/dev/null)" &&
+			without_niri_include "$niri_config" 2>/dev/null >"$tmp" && replace_niri_config "$tmp"; then
+			:
+		else
+			warn "Could not remove Wispr Flow's include line from $niri_config; it is optional, so niri keeps working."
+		fi
+		[ -z "$tmp" ] || rm -f "$tmp" 2>/dev/null || true
+	fi
+	[ -e "$niri_window_rules" ] && niri_rules_ours || return 0
+	if niri_rules_required; then
+		say "Kept $niri_window_rules: your niri config still requires it."
+		return 0
+	fi
+	rm -f "$niri_window_rules" 2>/dev/null || true
+}
+
+# NixOS starts no generic Linux program, the AppImage included, until its configuration lets it, and installs
+# packages only through that configuration.
+nixos_cannot_start() { [ -e "$etc_dir/NIXOS" ] && ! appimage_handler; }
+nixos_hints() {
+	[ -e "$etc_dir/NIXOS" ] || return 0
+	local packages
+	packages="$(missing_paste_packages)"
+	nixos_cannot_start || [ -n "$packages" ] || return 0
+	gap
+	warn "Wispr Flow needs this in your NixOS configuration, then sudo nixos-rebuild switch:"
+	! nixos_cannot_start || say "â€¢ programs.appimage = { enable = true; binfmt = true; };  to start Wispr Flow"
+	# shellcheck disable=SC2086
+	[ -z "$packages" ] || say "â€¢ $(printf 'pkgs.%s ' $packages)in environment.systemPackages, to paste on this desktop"
+}
+
+# Desktops whose portals offer no shortcut binding (COSMIC, Sway): say what is still missing.
+desktop_hints() {
+	[ -n "$portal" ] || return 0
+	if [ ! -e "$etc_dir/NIXOS" ] && [ -n "$(missing_paste_packages)" ]; then
+		say "To paste on this desktop, install the wtype and wl-clipboard packages."
+	fi
+	if ! grep -q 'portal\.GlobalShortcuts' <<<"$portal"; then
+		if [[ ":${XDG_CURRENT_DESKTOP:-}:" == *:GNOME:* ]]; then
+			say "GNOME before 48 has no shortcut portal: Wispr Flow adds a GNOME shortcut for dictation (hold to talk, or tap to start and stop)."
+		else
+			# The same command the app shows (manualToggleCommand in src/main/linux/linuxToggleShortcut.ts).
+			local toggle="$bin_link --toggle-dictation"
+			command -v gdbus >/dev/null 2>&1 &&
+				toggle="gdbus call --session --timeout 2 --dest ai.wispr.Flow --object-path /ai/wispr/Flow --method ai.wispr.Flow.Dictation.Toggle"
+			say "This desktop has no shortcut portal: bind a key in its keyboard settings to: $toggle"
+		fi
+	fi
+}
+
+# The app's toggle shortcut on GNOME before 48 (src/main/linux/gnomeCustomShortcut.ts); the user's own stay.
+# Every entry Flow writes (gnomeCustomShortcut.ts, the helper's gnome_cancel.rs): left behind, GNOME keeps their keys.
+gnome_shortcut_ids=(wispr-flow-dictation wispr-flow-paste-last wispr-flow-copy-last wispr-flow-command wispr-flow-cancel)
+remove_gnome_shortcut() {
+	command -v gsettings >/dev/null 2>&1 || return 0
+	local schema=org.gnome.settings-daemon.plugins.media-keys
+	local list id path changed=0
+	list="$(gsettings get "$schema" custom-keybindings 2>/dev/null)" || return 0
+	for id in "${gnome_shortcut_ids[@]}"; do
+		path=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/$id/
+		case "$list" in *"'$path'"*) ;; *) continue ;; esac
+		list="$(sed -e "s|'$path'||; s|\[, |[|; s|, , |, |; s|, \]|]|" <<<"$list")"
+		changed=1
+		for key in name command binding; do gsettings reset "$schema.custom-keybinding:$path" "$key" || true; done
+	done
+	[ "$changed" = 1 ] || return 0
+	[ "$list" = "[]" ] && list="@as []"
+	gsettings set "$schema" custom-keybindings "$list" || true
+}
+
+# Flow's paste extension, installed by the app for this user, and its entry in GNOME's enabled list.
+# GNOME 48 and later keep the shortcuts an app registered through the GlobalShortcuts portal, per app id, after the app
+# is gone; a reinstall would then skip the shortcut approval. Flow registers under its app id and the Dictation one.
+remove_portal_shortcuts() {
+	command -v gsettings >/dev/null 2>&1 || return 0
+	local schema=org.gnome.settings-daemon.global-shortcuts list id
+	list="$(gsettings get "$schema" applications 2>/dev/null)" || return 0
+	for id in "$app_id" "$app_id.Dictation"; do
+		gsettings reset "$schema.application:/org/gnome/settings-daemon/global-shortcuts/$id/" shortcuts 2>/dev/null || true
+		list="$(sed -e "s|'$id'||; s|\[, |[|; s|, , |, |; s|, \]|]|" <<<"$list")"
+	done
+	[ "$list" = "[]" ] && list="@as []"
+	gsettings set "$schema" applications "$list" 2>/dev/null || true
+}
+remove_gnome_extension() {
+	rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/wispr-flow@wispr.ai"
+	command -v gsettings >/dev/null 2>&1 || return 0
+	local list
+	list="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null)" || return 0
+	case "$list" in *"'wispr-flow@wispr.ai'"*) ;; *) return 0 ;; esac
+	list="$(sed -e "s|'wispr-flow@wispr.ai'||; s|\[, |[|; s|, , |, |; s|, \]|]|" <<<"$list")"
+	[ "$list" = "[]" ] && list="@as []"
+	gsettings set org.gnome.shell enabled-extensions "$list" || true
+}
+
+# The helper switches the session's toolkit accessibility on and back off at quit; a marker left by a helper that died
+# means it is still on (rust-native-helper a11y_switch.rs). The bus may be gone (a tty): GNOME's key is where it lives.
+restore_toolkit_accessibility() {
+	local marker="$config_home/Wispr Flow/toolkit-accessibility-switched-on" off=""
+	[ -f "$marker" ] || return 0
+	# A screen reader needs the switch on whoever turned it on: the marker goes, the value stays.
+	if [ "$(gsettings get org.gnome.desktop.a11y.applications screen-reader-enabled 2>/dev/null)" = "true" ]; then
+		rm -f "$marker"
+		return 0
+	fi
+	busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b false >/dev/null 2>&1 && off=1
+	gsettings reset org.gnome.desktop.interface toolkit-accessibility >/dev/null 2>&1 && off=1
+	[ -z "$off" ] || rm -f "$marker"
+}
+
+remove_url_handler() {
+	local list="$config_home/mimeapps.list"
+	[ -f "$list" ] || return 0
+	sed -i --follow-symlinks '/^x-scheme-handler\/wispr-flow=/d' "$list" 2>/dev/null || true
+}
+
+# The helper takes these back when it quits; this covers one that was killed. A mouse button the user remapped is theirs.
+remove_mouse_button_keys() {
+	local rc="$config_home/kcminputrc" entry key changed=""
+	[ -f "$rc" ] && command -v kwriteconfig6 >/dev/null 2>&1 || return 0
+	for entry in "ExtraButton1=Key,Launch (5)" "ExtraButton2=Key,Launch (6)" "MiddleButton=Key,Launch (7)"; do
+		key="${entry%%=*}"
+		if sed -n '/^\[ButtonRebinds\]\[Mouse\]$/,/^\[/p' "$rc" | grep -qxF "$entry"; then
+			kwriteconfig6 --file kcminputrc --group ButtonRebinds --group Mouse --key "$key" --delete && changed=1
+		fi
+	done
+	[ -z "$changed" ] && return 0
+	busctl --user call org.kde.KWin /Plugins org.kde.KWin.Plugins UnloadPlugin s buttonsrebind >/dev/null 2>&1 || true
+	busctl --user call org.kde.KWin /Plugins org.kde.KWin.Plugins LoadPlugin s buttonsrebind >/dev/null 2>&1 || true
+}
+
+do_uninstall() {
+	stop_app || true
+	remove_appimage_run_copies
+	restore_toolkit_accessibility
+	remove_mouse_button_keys
+	remove_gnome_shortcut
+	remove_portal_shortcuts
+	remove_url_handler
+	remove_omarchy_dictation
+	remove_hyprland_autostart
+	remove_niri_window_rules
+	rm -f "$desktop_file" "$dictation_desktop_file" "$helper_desktop_file" "$icon_file" "$autostart_file"
+	rm -f "$data_home/applications/$app_id.Helper-"*.desktop
+	if [ -L "$bin_link" ] && [ "$(readlink "$bin_link")" = "$appimage" ]; then rm -f "$bin_link"; fi
+	rm -rf "$install_dir"
+	remove_gnome_extension
+	rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/fcitx5/addon/wispr-flow.conf"
+	# Left by builds that pasted through GNOME's RemoteDesktop portal before the log-out.
+	rm -f "$config_home/Wispr Flow/linux-helper-restore-token"
+	refresh_desktop_database
+	# Last: the only step that asks for sudo, so a refusal leaves nothing else undone.
+	remove_apparmor_profile
+	if [ "$mode" = purge ]; then
+		rm -rf "$config_home/Wispr Flow" "${XDG_CACHE_HOME:-$HOME/.cache}/Wispr Flow"
+		ok "Removed Wispr Flow and its data."
+	else
+		ok "Removed Wispr Flow. Your settings and history stay in $config_home/Wispr Flow (--purge removes them)."
+	fi
+}
+
+case "$mode" in
+install)
+	banner
+	do_install
+	;;
+uninstall | purge)
+	banner uninstall
+	do_uninstall
+	;;
+esac

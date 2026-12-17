@@ -133,6 +133,8 @@
         settings = {
           # sudo keyd monitor to see the keycodes
           main = {
+            # Hyprland binds this chord to Wispr Flow dictation.
+            "space+backspace" = "f13";
           };
 
           control = {
@@ -290,6 +292,11 @@
 
   # binary stub for things like uv
   programs.nix-ld.enable = true;
+
+  programs.appimage = {
+    enable = true;
+    binfmt = true;
+  };
 
   # List services that you want to enable:
 

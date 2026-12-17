@@ -76,6 +76,15 @@ in {
 
     # utilities
     wl-clipboard
+
+    # Wispr Flow installation and Wayland paste
+    appimage-run
+    desktop-file-utils
+    openssl
+    wtype
+    xdg-utils
+    (pkgs.callPackage ./wispr {})
+
     ripgrep
     lcov
     docker

@@ -23,6 +23,7 @@ Updated: 2026-10-06. Repository status and backlog; implementation changes still
 
 ## Maintenance
 
+- [ ] Revisit [Wispr Flow checksum tracking](config/wispr/install.sh) after an in-app update. If Flow replaces the AppImage and a newer release reaches the feed before `wu` runs, the installed hash may match neither the saved record nor the latest signed release. Test recovery while preserving signature verification and downgrade protection.
 - [ ] Defer npm activation cleanup to a separate reviewed change: move package downloads out of activation, choose explicit version/update ownership and preserve existing npm configuration.
 - [ ] Defer laptop swap cleanup to a separate reviewed change: verify the existing Btrfs swapfile and choose one creation mechanism in place of overlapping `swapDevices`, tmpfiles and custom activation logic.
 - [ ] Add one safe entry point for existing Nix parsing, shell syntax checks and Python adapter tests; document QML tool requirements. This does not authorize entering a build-capable test shell.
