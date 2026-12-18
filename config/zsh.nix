@@ -23,7 +23,7 @@
     shellAliases = {
       cd = "z";
       cq = "${config.home.homeDirectory}/.local/bin/cq";
-      cat = "${config.home.homeDirectory}/.local/bin/bat-or-glow";
+      cat = "bat";
       close-meet = "${config.home.homeDirectory}/.local/bin/close-meet";
       kitty-rename = "${config.home.homeDirectory}/.local/bin/kitty-rename";
       ssh-dt = "kitty +kitten ssh jordan@dt";

@@ -41,6 +41,12 @@ vim.api.nvim_create_autocmd("FileType", {
 	end,
 })
 
+-- Wrap table cells without disabling prose wrapping in the window.
+require("markdown-table-wrap").setup({
+	preview_mode = "inline",
+	inline_wrap_scope = "never",
+})
+
 -- nvim scrollbar
 require("scrollbar").setup()
 

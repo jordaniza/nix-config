@@ -36,7 +36,6 @@ in {
     socat
     copyq
     wmctrl
-    glow
     hcloud
     just
     (pkgs.callPackage ./vars.nix {})

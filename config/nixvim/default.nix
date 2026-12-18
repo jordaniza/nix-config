@@ -4,6 +4,16 @@
   ...
 }: let
   extraConfig = builtins.readFile ./lua/extraConfig.lua;
+  markdown-table-wrap-nvim = pkgs.vimUtils.buildVimPlugin {
+    pname = "markdown-table-wrap.nvim";
+    version = "unstable-2026-12-17";
+    src = pkgs.fetchFromGitHub {
+      owner = "ice345";
+      repo = "markdown-table-wrap.nvim";
+      rev = "c20829f227b0883e5dcacccc7aa054ad582d7286";
+      hash = "sha256-BIfgpE8IUB8PSbYsg4qByq7Xvz2ylyEpqSVwlTBq3oU=";
+    };
+  };
   image-nvim = pkgs.vimUtils.buildVimPlugin {
     pname = "image.nvim";
     version = "1.5.1";
@@ -51,6 +61,7 @@ in {
       nvim-scrollbar
       luasnip
       image-nvim
+      markdown-table-wrap-nvim
     ];
 
     extraPackages = [pkgs.imagemagick pkgs.terraform];
