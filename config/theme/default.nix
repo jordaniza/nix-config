@@ -29,6 +29,7 @@ in {
     "theme/quickshell/TmuxSessionRow.qml".source = ./quickshell/TmuxSessionRow.qml;
     "theme/quickshell/ListMessage.qml".source = ./quickshell/ListMessage.qml;
     "theme/quickshell/Icons.qml".source = ./quickshell/Icons.qml;
+    "theme/firefox/userChrome.css".source = files.firefox;
     "theme/hyprland.conf".source = files.hyprland;
     "theme/mako.conf".source = files.mako;
     "waybar/style.css".source = files.waybar;

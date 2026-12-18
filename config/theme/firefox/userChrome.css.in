@@ -1,0 +1,40 @@
+#sidebar-container, .tab-label, #tabs-newtab-button,
+#urlbar, #urlbar-input, .urlbarView {
+  font-family: "@monoFont@", "Fira Code", monospace !important;
+}
+
+@media (prefers-color-scheme: dark) and (forced-colors: none) {
+  #main-window, #main-window > body, #browser, #navigator-toolbox {
+    background: transparent !important;
+  }
+
+  #toolbar-menubar, #TabsToolbar, #nav-bar, #PersonalToolbar,
+  #sidebar-container {
+    background: rgb(from #@background@ r g b / 90%) !important;
+  }
+
+  #urlbar[open] #urlbar-background {
+    background-color: rgb(from #@background@ r g b / 95%) !important;
+  }
+
+  #urlbar:not([open], [focused]) #urlbar-background {
+    background-color: transparent !important;
+  }
+
+  .tab-background[selected] {
+    background-color: rgb(from #@muted@ r g b / 20%) !important;
+  }
+
+  #urlbar {
+    --urlbarView-highlight-background: #@selection@ !important;
+    --urlbarView-highlight-color: #@foreground@ !important;
+  }
+
+  .urlbarView-row:not([selected]) .urlbarView-url {
+    color: #@cyan@ !important;
+  }
+
+  panel, menupopup {
+    --panel-background: rgb(from #@background@ r g b / 95%) !important;
+  }
+}

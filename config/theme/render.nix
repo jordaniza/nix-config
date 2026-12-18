@@ -4,6 +4,9 @@
     inherit (palette) background foreground selection accent muted warning critical yellow green white;
   };
 in {
+  firefox = pkgs.replaceVars ./firefox/userChrome.css.in {
+    inherit (palette) monoFont background selection foreground cyan muted;
+  };
   waybarTmuxCounts = pkgs.replaceVars ./waybar-tmux-counts.txt.in {
     inherit (palette) white accent;
   };

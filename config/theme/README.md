@@ -9,6 +9,7 @@ reference its installed files; do not add inline CSS or local color overrides.
 | Input | Output consumer |
 | --- | --- |
 | `gtk-colors.css.in` | Shared GTK color declarations imported by both CSS files |
+| `firefox/userChrome.css.in` | Firefox sidebar, address bar and search suggestions |
 | `waybar.css` | Bar styling |
 | `wofi.css` | Launcher styling |
 | `hyprland.conf.in` | Window borders, gaps, decorations and animations |
@@ -16,6 +17,14 @@ reference its installed files; do not add inline CSS or local color overrides.
 | `tmux.conf.in` | Dracula chevrons, hidden session label, pane borders and selection colors |
 | `mako.conf.in` | Notification appearance, including critical border color |
 | `quickshell/Theme.qml.in` | Shared QML colors and typography |
+
+Home Manager installs `~/.config/theme/firefox/userChrome.css`. To opt in,
+find the profile's root directory in `about:profiles`. In that directory,
+create `chrome/` if needed and symlink `chrome/userChrome.css` to the
+installed file. Preserve any existing stylesheet. In that profile, set
+`toolkit.legacyUserProfileCustomizations.stylesheets` to `true` in
+`about:config`. For desktop transparency also set `widget.transparent-windows`
+to `true`. Fully restart Firefox. Repeat for each desired profile.
 
 `pkgs.replaceVars` substitutes named `@token@` placeholders and rejects missing
 or unused replacements at build time. Native GTK references such as
